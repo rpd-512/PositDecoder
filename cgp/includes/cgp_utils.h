@@ -5,10 +5,9 @@
 
 // ============================================================================
 // CGP (Cartesian Genetic Programming) representation for evolving small
-// combinational circuits, applied here to searching for a smaller LOD4
-// (4-input leading-one/leading-digit detector, 2-bit priority-encoded
-// output) than the 4-gate hand-derived version (NOR+INV+AND+OR, 20.0192
-// area units).
+// combinational circuits, applied here to searching for a small LOD8
+// (8-input leading-one/leading-digit detector, 3-bit priority-encoded
+// output).
 //
 // Signal indexing convention (used throughout this file):
 //   Signals 0 .. NUM_INPUTS-1            = primary circuit inputs
@@ -21,16 +20,30 @@
 // topological sort.
 // ============================================================================
 
-constexpr int NUM_INPUTS  = 4;   // in[3], in[2], in[1], in[0]
-constexpr int NUM_OUTPUTS = 2;   // out[1], out[0]
+constexpr int NUM_INPUTS  = 8;   // in[7]..in[0]
+constexpr int NUM_OUTPUTS = 3;   // out[2], out[1], out[0]
 
-// Number of candidate gates available to the search. This is deliberately
-// larger than the 4 gates needed by the hand-derived circuit so evolution
-// has room to find a smaller (or equal) solution; unused nodes simply end
-// up inactive and cost zero area (see mark_active / compute_area below).
-constexpr int NUM_NODES = 12;
+// Number of candidate gates available to the search. LOD8 needs more gates
+// than LOD4 to encode the wider priority structure, so this is bumped up
+// accordingly; unused nodes simply end up inactive and cost zero area
+// (see mark_active / compute_area below). If the search struggles to reach
+// 100% correctness, try raising this further.
+constexpr int NUM_NODES = 32;
 
 constexpr int GENOTYPE_INPUT_SLOTS = 3; // max gate arity in GateLibrary (MUX2)
+
+// ----------------------------------------------------------------------
+// Which primary inputs the search is *required* to structurally reference.
+// The LOD8 casez target is a don't-care on in[0] (out is independent of
+// it), so in[0] is excluded from the requirement; in[1..NUM_INPUTS-1] are
+// required since the target function provably depends on each of them --
+// any circuit that's 100% correct on the truth table *must* depend on
+// each required bit, so this tier mainly helps the search find that
+// dependence sooner rather than fixing a correctness bug.
+// ----------------------------------------------------------------------
+constexpr int REQUIRED_INPUT_LO = 1;              // first input index that must be used
+constexpr int REQUIRED_INPUT_HI = NUM_INPUTS - 1; // last input index that must be used (inclusive)
+constexpr int NUM_REQUIRED_INPUTS = REQUIRED_INPUT_HI - REQUIRED_INPUT_LO + 1;
 
 // ----------------------------------------------------------------------
 // Genotype element. Deliberately lightweight (no string id, no dynamic
@@ -54,11 +67,14 @@ struct Individual
 };
 
 // Fitness is compared lexicographically: correctness first (maximize),
-// area second (minimize) -- so evolution only starts trading away
-// correctness-improving mutations for area once it is already 100% correct.
+// then required-input structural coverage (maximize), then area
+// (minimize) -- so evolution only starts trading away correctness for
+// input coverage, or input coverage for area, once the tier above it is
+// already maxed out.
 struct Fitness
 {
-    int    correct_bits; // out of NUM_OUTPUTS * (number of test vectors)
+    int    correct_bits;  // out of NUM_OUTPUTS * (number of test vectors)
+    int    inputs_used;   // out of NUM_REQUIRED_INPUTS
     double area;
 };
 
@@ -67,6 +83,8 @@ inline bool is_better(const Fitness& a, const Fitness& b)
 {
     if (a.correct_bits != b.correct_bits)
         return a.correct_bits > b.correct_bits;
+    if (a.inputs_used != b.inputs_used)
+        return a.inputs_used > b.inputs_used;
     return a.area < b.area;
 }
 
@@ -224,10 +242,60 @@ inline double compute_area(const Individual& ind)
 }
 
 // ----------------------------------------------------------------------
+// Required-input structural coverage.
+//
+// Determines which primary inputs are structurally reachable from an
+// output: either an output gene names the input directly, or the input
+// feeds an active gate. This is a structural check (does the signal
+// appear in the active DAG at all), not direct proof that the bit
+// changes some output's value -- but on a truth table where a bit
+// genuinely matters, 100% correctness plus structural use is equivalent
+// to functional dependence, since a correct circuit that never touched a
+// load-bearing bit couldn't match the truth table on all rows.
+// ----------------------------------------------------------------------
+inline std::array<bool, NUM_INPUTS> mark_used_inputs(const Individual& ind,
+                                                      const std::array<bool, NUM_NODES>& active)
+{
+    std::array<bool, NUM_INPUTS> used{};
+    used.fill(false);
+
+    for (int o : ind.outputs)
+        if (o < NUM_INPUTS)
+            used[o] = true;
+
+    for (int i = 0; i < NUM_NODES; ++i)
+    {
+        if (!active[i])
+            continue;
+        int arity = gate_arity(ind.nodes[i].type);
+        for (int k = 0; k < arity; ++k)
+        {
+            int in_idx = ind.nodes[i].inputs[k];
+            if (in_idx < NUM_INPUTS)
+                used[in_idx] = true;
+        }
+    }
+    return used;
+}
+
+// Counts only the inputs in [REQUIRED_INPUT_LO, REQUIRED_INPUT_HI], so
+// exempt inputs (e.g. in[0], which the target function doesn't depend on)
+// never affect this tier of fitness.
+inline int count_required_inputs_used(const Individual& ind,
+                                       const std::array<bool, NUM_NODES>& active)
+{
+    std::array<bool, NUM_INPUTS> used = mark_used_inputs(ind, active);
+    int count = 0;
+    for (int k = REQUIRED_INPUT_LO; k <= REQUIRED_INPUT_HI; ++k)
+        if (used[k]) ++count;
+    return count;
+}
+
+// ----------------------------------------------------------------------
 // Fitness evaluation against a truth table.
 //
 // The truth table is passed in as a list of (input vector, expected
-// output vector) pairs so main.cpp owns the LOD4-specific target function;
+// output vector) pairs so main.cpp owns the LOD8-specific target function;
 // cgp_utils.h itself stays circuit-generic.
 // ----------------------------------------------------------------------
 struct TestVector
@@ -247,11 +315,18 @@ inline Fitness evaluate_fitness(const Individual& ind,
             if (actual[o] == tv.expected[o])
                 ++correct;
     }
-    // Area is only meaningful once a circuit is fully correct, but it's
-    // cheap enough (bounded by NUM_NODES) to compute unconditionally and
-    // let is_better() decide whether it matters yet.
-    double area = compute_area(ind);
-    return Fitness{correct, area};
+    // Active-node set is reused for both area and required-input coverage,
+    // so we only walk mark_active() once per fitness evaluation.
+    std::array<bool, NUM_NODES> active = mark_active(ind);
+
+    double area = 0.0;
+    for (int i = 0; i < NUM_NODES; ++i)
+        if (active[i])
+            area += GetGateInfo(ind.nodes[i].type).area;
+
+    int used = count_required_inputs_used(ind, active);
+
+    return Fitness{correct, used, area};
 }
 
 // ----------------------------------------------------------------------
